@@ -1,112 +1,211 @@
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: nodered-data
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 1Gi
+# Node-RED for c1.
+#
+# c1 conventions this follows:
+# - Gateway API only; no legacy Ingress.
+# - Traefik terminates TLS with the cluster wildcard certificate.
+# - Persistent single-pod app state on ceph-block RWO.
+# - PSA baseline namespace.
+#
+# External URL:
+#   https://nodered.cluster.nxu.ae/
+#
+# Auth model:
+#   This route points directly at Node-RED because adminAuth is enabled in
+#   settings.js. To put Authentik in front as an additional SSO gate, add a
+#   ProxyProvider/Application entry to c1's Authentik proxy-apps blueprint and
+#   repoint the HTTPRoute backend to authentik-server in the authentik namespace.
 ---
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: Namespace
 metadata:
   name: node-red
   labels:
-    app: node-red
+    kubernetes.io/metadata.name: node-red
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: baseline
+    pod-security.kubernetes.io/audit: baseline
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: node-red-data
+  namespace: node-red
+  labels:
+    app.kubernetes.io/name: node-red
+    app.kubernetes.io/instance: node-red
 spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: node-red
-  template:
-    metadata:
-      labels:
-        app: node-red
-    spec:
-      securityContext:
-        runAsUser: 1000
-        fsGroup: 1000
-      containers:
-      - name: node-red
-        image: ghcr.io/mssaleh/node-red-docker:main
-        imagePullPolicy: Always
-        env:
-          - name: TZ
-            value: "Asia/Dubai"
-          - name: NODE_RED_ENABLE_PROJECTS
-            value: "True"
-          - name: NODE_RED_CREDENTIAL_SECRET
-            valueFrom:
-              secretKeyRef:
-                name: nodered-secret
-                key: credentials
-          - name: NODE_RED_ADMIN_USERNAME
-            valueFrom:
-              secretKeyRef:
-                name: nodered-secret
-                key: admin-username
-          - name: NODE_RED_ADMIN_HASHED_PASSWORD
-            valueFrom:
-              secretKeyRef:
-                name: nodered-secret
-                key: admin-password
-          - name: NODE_RED_HTTP_USERNAME
-            valueFrom:
-              secretKeyRef:
-                name: nodered-secret
-                key: http-username
-          - name: NODE_RED_HTTP_HASHED_PASSWORD
-            valueFrom:
-              secretKeyRef:
-                name: nodered-secret
-                key: http-password
-        ports:
-          - containerPort: 1880
-        volumeMounts:
-          - name: nodered-data-volume
-            mountPath: /data
-
-      volumes:
-        - name: nodered-data-volume
-          persistentVolumeClaim:
-            claimName: nodered-data
-
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ceph-block
+  resources:
+    requests:
+      storage: 2Gi
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: node-red
+  namespace: node-red
+  labels:
+    app.kubernetes.io/name: node-red
+    app.kubernetes.io/instance: node-red
 spec:
+  type: ClusterIP
   selector:
-    app: node-red
+    app.kubernetes.io/name: node-red
+    app.kubernetes.io/instance: node-red
   ports:
-    - port: 1880
-      targetPort: 1880
+    - name: http
+      port: 1880
+      targetPort: http
       protocol: TCP
 ---
-apiVersion: networking.k8s.io/v1
-kind: Ingress
+apiVersion: apps/v1
+kind: Deployment
 metadata:
   name: node-red
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-production
-    kubernetes.io/tls-acme: 'true'
+  namespace: node-red
+  labels:
+    app.kubernetes.io/name: node-red
+    app.kubernetes.io/instance: node-red
+    app.kubernetes.io/component: editor
 spec:
+  revisionHistoryLimit: 3
+  replicas: 1
+  # Node-RED keeps mutable projects, flows, credentials, and installed palette
+  # modules under one RWO /data PVC. Recreate avoids multi-attach during rollout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: node-red
+      app.kubernetes.io/instance: node-red
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: node-red
+        app.kubernetes.io/instance: node-red
+        app.kubernetes.io/component: editor
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: node-red
+          image: ghcr.io/mssaleh/node-red-docker:main
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 1880
+              protocol: TCP
+          env:
+            - name: TZ
+              value: Asia/Dubai
+            - name: NODE_RED_ENABLE_PROJECTS
+              value: "true"
+            - name: NODE_RED_BCRYPT_ROUNDS
+              value: "10"
+            - name: NODE_RED_CREDENTIAL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nodered-secret
+                  key: credentials
+            - name: NODE_RED_ADMIN_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: nodered-secret
+                  key: admin-username
+            - name: NODE_RED_ADMIN_HASHED_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nodered-secret
+                  key: admin-password
+            - name: NODE_RED_HTTP_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: nodered-secret
+                  key: http-username
+                  optional: true
+            - name: NODE_RED_HTTP_HASHED_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: nodered-secret
+                  key: http-password
+                  optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: node-red-data
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: node-red
+  namespace: node-red
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: traefik-gateway
+      namespace: traefik
+  hostnames:
+    - nodered.cluster.nxu.ae
   rules:
-    - host: nodered.nxu.ae
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: node-red
-                port:
-                  number: 1880
-  ingressClassName: nginx
-  tls:
-    - hosts:
-        - nodered.nxu.ae
-      secretName: nodered-nxu-ae-tls
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      # Node-RED deploys and project Git operations can be slow behind the UI.
+      # Keep this under Traefik's c1-wide 1800s cap.
+      timeouts:
+        request: 1700s
+        backendRequest: 1700s
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: node-red
+          port: 1880

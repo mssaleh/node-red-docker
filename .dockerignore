@@ -1,0 +1,12 @@
+.git
+.github
+.agents
+.codex
+.env
+*.log
+node_modules
+nodered-data
+npm-debug.log*
+Dockerfile*
+docker-compose*.yaml
+docker-compose*.yml

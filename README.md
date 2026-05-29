@@ -1,112 +1,109 @@
 # Node-RED Docker Deployment
 
-This repository contains the necessary configuration files to deploy Node-RED in a Docker environment with secure authentication and persistent storage.
+This repository builds a thin custom Node-RED image with authentication,
+persistent `/data`, Docker Compose, Kubernetes manifests, and a GHCR publishing
+workflow.
 
-## Features
+## Current Baseline
 
-- Customized Node-RED Docker image based on the official image
-- Built-in password hashing functionality with bcryptjs
-- Environment variable-based configuration
-- Authentication for both admin interface and HTTP nodes
-- Comprehensive validation and error handling for configuration
-- Support for Kubernetes deployment
-- Volume persistence for Node-RED data
-- Timezone configuration
-- Optimized settings.js handling using Node-RED's --settings parameter
+- Node-RED image: `nodered/node-red:4.1.10-22`
+- Runtime: Node.js 22 variant of the official Node-RED image
+- No extra palette packages are bundled. Install nodes later from Node-RED's
+  Palette Manager; they will be written under persistent `/data`.
+- Projects are enabled by default. The current official base image includes the
+  required `git` and `ssh-keygen` tools, and the entrypoint verifies them.
+- GitHub Actions build multi-arch images for `linux/amd64`, `linux/arm64`, and
+  `linux/arm/v7`, then publishes SBOM/provenance metadata and signs the image.
 
-## Getting Started
+## Docker Compose
 
-### Prerequisites
+Prerequisites:
 
-- Docker and Docker Compose installed
-- For Kubernetes: kubectl and a running Kubernetes cluster
+- Docker with Compose v2.30.0 or newer. The Compose file uses `env_file`
+  `format: raw` so bcrypt hashes and passwords with `$` characters are passed
+  without interpolation.
 
-### Docker Compose Setup
-
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/yourusername/nodered-docker.git
-   cd nodered-docker
-   ```
-
-2. Create an `.env` file based on the `env.example`:
-   ```bash
-   cp env.example .env
-   ```
-
-3. Edit the `.env` file to set your credentials and configuration.
-
-4. Start the Node-RED container:
-   ```bash
-   docker-compose up -d
-   ```
-
-5. Access Node-RED at http://localhost:1880 and log in with your configured credentials.
-
-### Authentication Configuration
-
-This setup provides two authentication methods:
-
-1. **Admin Authentication**: Controls who can access the Node-RED editor and admin pages
-2. **HTTP Node Authentication**: Controls who can access HTTP endpoints created by Node-RED flows
-
-Passwords can be provided either in plain text (they will be hashed automatically at startup) or pre-hashed using bcrypt.
-
-### Environment Variables
-
-See the `env.example` file for all available configuration options.
-
-### Configuration Validation
-
-The container performs several validation checks at startup:
-
-- **Required Variables**: Verifies that essential environment variables like `NODE_RED_CREDENTIAL_SECRET` are set
-- **Password Strength**: Checks password length and warns if passwords are less than 8 characters
-- **File/Directory Permissions**: Validates that required directories are writable
-- **Node-RED Installation**: Confirms that Node-RED is correctly installed
-
-If critical validation checks fail, the container will exit with an error message, preventing insecure configurations from running.
-
-## Kubernetes Deployment
-
-For Kubernetes deployment, use the provided `manifest-nodered.yml` file:
-
-1. Create a Kubernetes secret for your credentials:
-   ```bash
-   kubectl create secret generic nodered-secret \
-     --from-literal=credentials=your_random_credential_secret \
-     --from-literal=admin-username=admin \
-     --from-literal=admin-password=your_admin_password_hash \
-     --from-literal=http-username=http \
-     --from-literal=http-password=your_http_password_hash
-   ```
-
-2. Apply the configuration:
-   ```bash
-   kubectl apply -f manifest-nodered.yml
-   ```
-
-## Building the Docker Image
-
-To build the Docker image locally:
+Start locally:
 
 ```bash
-docker build -t nodered-custom .
+cp env.example .env
+openssl rand -hex 32
+docker compose up --build -d
 ```
 
-## File Structure
+Edit `.env` before starting. `NODE_RED_ADMIN_PASSWORD` can be plaintext; the
+entrypoint hashes it at startup. For pre-hashed credentials, set
+`NODE_RED_ADMIN_HASHED_PASSWORD` instead.
 
-- `docker-compose.yaml`: Docker Compose configuration for local deployment
-- `Dockerfile`: Docker image definition with optimized settings.js handling
-- `entrypoint.sh`: Container entrypoint script that handles password hashing
-- `settings.js`: Node-RED settings file with authentication configuration stored in a fixed, non-volume location
-- `manifest-nodered.yml`: Kubernetes deployment manifest
-- `env.example`: Example environment variables file
+Node-RED will be available at `http://localhost:1880`.
 
-## Implementation Notes
+## Environment
 
-The settings.js file is stored at `/usr/src/node-red/config/settings.js` and Node-RED is configured to use this file with the `--settings` parameter. This approach eliminates the need for copying settings files during container initialization and avoids issues with volume mounts overwriting configuration files.
+| Variable | Required | Notes |
+| --- | --- | --- |
+| `NODE_RED_CREDENTIAL_SECRET` | yes | Stable secret for encrypted credentials. Changing it breaks existing encrypted credentials. |
+| `NODE_RED_ADMIN_USERNAME` | no | Defaults to `admin`. |
+| `NODE_RED_ADMIN_PASSWORD` | one admin password value | Plaintext password, hashed at startup. |
+| `NODE_RED_ADMIN_HASHED_PASSWORD` | one admin password value | Bcrypt hash. Takes precedence over plaintext. |
+| `NODE_RED_BCRYPT_ROUNDS` | no | Defaults to `10`; valid range is `8` to `14`. |
+| `NODE_RED_HTTP_USERNAME` | no | Enables HTTP In node basic auth when paired with a password. |
+| `NODE_RED_HTTP_PASSWORD` | no | Plaintext HTTP In node password. |
+| `NODE_RED_HTTP_HASHED_PASSWORD` | no | Bcrypt hash for HTTP In node auth. |
+| `NODE_RED_ENABLE_PROJECTS` | no | Projects are enabled by default. Set to `false` to disable. |
+| `TZ` | no | Defaults to `Asia/Dubai` in Compose/Kubernetes examples. |
 
-## License
+For Docker/Kubernetes secrets, the entrypoint also supports `_FILE` variants for
+secret values, such as `NODE_RED_ADMIN_HASHED_PASSWORD_FILE`.
 
-This project is open-source and free to use.
+## Kubernetes
+
+The manifest follows the c1 cluster conventions: namespace `node-red`,
+`ceph-block` persistence, Gateway API `HTTPRoute`, and URL
+`https://nodered.cluster.nxu.ae/`.
+
+Create the namespace and secret with bcrypt hashes for the `*-password` keys,
+then apply the manifest:
+
+```bash
+kubectl create namespace node-red --dry-run=client -o yaml | kubectl apply -f -
+kubectl label namespace node-red \
+  pod-security.kubernetes.io/enforce=baseline \
+  pod-security.kubernetes.io/warn=baseline \
+  pod-security.kubernetes.io/audit=baseline \
+  --overwrite
+
+kubectl create secret generic nodered-secret -n node-red \
+  --from-literal=credentials=your_random_credential_secret \
+  --from-literal=admin-username=admin \
+  --from-literal=admin-password='your_admin_bcrypt_hash' \
+  --from-literal=http-username=http \
+  --from-literal=http-password='your_http_bcrypt_hash' \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl apply -f manifest-nodered.yml
+```
+
+The HTTP node auth keys are optional; omit `http-username` and `http-password`
+if you do not want `httpNodeAuth`. Review the hostname, storage class, and
+Gateway name before applying in a different cluster.
+
+## Updating
+
+Build the image locally:
+
+```bash
+docker build -t node-red-custom .
+```
+
+Dependabot is configured for the Docker base image and GitHub Actions.
+
+## Official References
+
+- Node-RED Docker guide: https://nodered.org/docs/getting-started/docker
+- Node-RED security settings: https://nodered.org/docs/user-guide/runtime/securing-node-red
+- Node-RED runtime configuration: https://nodered.org/docs/user-guide/runtime/configuration
+- Node-RED projects: https://nodered.org/docs/user-guide/projects/
+- Node-RED Flow Library: https://flows.nodered.org/
+- Docker Compose environment files: https://docs.docker.com/reference/compose-file/services/#env_file
+- Docker GitHub Actions: https://docs.docker.com/build/ci/github-actions/
+- GitHub artifact attestations: https://docs.github.com/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations
