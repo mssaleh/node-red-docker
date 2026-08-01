@@ -1,4 +1,4 @@
-FROM nodered/node-red:4.1.10-22
+FROM nodered/node-red:5.0.1-24
 
 WORKDIR /usr/src/node-red
 RUN mkdir -p /usr/src/node-red/config /data/nodes
